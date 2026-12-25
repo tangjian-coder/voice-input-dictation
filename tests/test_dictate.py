@@ -168,6 +168,13 @@ class TestOverlayTextLayout:
         assert overlay.q.get_nowait() == ("preview", "old", 1, "cloud_fallback")
         assert overlay.q.get_nowait() == ("recording", "", 2, "local")
 
+    def test_overlay_backend_seq_cache_is_bounded(self) -> None:
+        overlay = Overlay([0.0])
+        for seq in range(100):
+            overlay.set_backend("local", seq=seq)
+        assert len(overlay._backend_by_seq) <= 64
+        assert 99 in overlay._backend_by_seq
+
 
 class TestPillRendering:
     def test_base_and_frame_size_and_format(self) -> None:

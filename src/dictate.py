@@ -620,7 +620,7 @@ _local_service_proc: subprocess.Popen[bytes] | None = None
 
 
 def _run_local_service_script(cfg: AppConfig) -> bool:
-    """Spawn the WSL vLLM server in its own detached process."""
+    """Spawn the WSL vLLM server as a background process."""
     global _local_service_proc
     script = ROOT / "scripts" / "local_asr.sh"
     if not script.exists():
@@ -1151,8 +1151,11 @@ class Overlay:
         """Bind a backend label to one recording sequence or the default."""
         if seq is None:
             self.backend = backend
-        else:
-            self._backend_by_seq[seq] = backend
+            return
+        self._backend_by_seq[seq] = backend
+        if len(self._backend_by_seq) > 64:
+            for old_seq in sorted(self._backend_by_seq)[:-32]:
+                self._backend_by_seq.pop(old_seq, None)
 
     def _backend_for_seq(self, seq: int) -> str:
         return self._backend_by_seq.get(seq, self.backend)
