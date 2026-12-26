@@ -1318,6 +1318,98 @@ class TestAudioStreamLifecycle:
         app._close_stream()
         assert app.stream is None
 
+    def test_callback_updates_heartbeat_while_idle(self) -> None:
+        app = DictationApp(make_cfg(), paste=False)
+        app.last_callback_at = 0.0
+        app._audio_callback(np.zeros((160, 1), dtype=np.int16), 160, None, None)
+        assert app.last_callback_at > 0.0
+
+    def test_stale_stream_reopens_on_key_down(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _fake, created, _err = self._install_fake_sd(monkeypatch)
+        app = DictationApp(make_cfg(), paste=False)
+        app._open_stream()
+        app.last_callback_at = time.monotonic() - 5.0
+        posts: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            app.overlay, "post", lambda a, t="", seq=-1: posts.append((a, t))
+        )
+        app._on_key_down()
+        assert len(created) == 2
+        assert created[0].stopped is True and created[0].closed is True
+        assert app.stream is created[1] and created[1].started is True
+        assert app.is_recording is True
+        assert ("recording", "") in posts
+        app._finish_recording()
+        app._close_stream()
+        _close_session(app)
+
+    def test_inactive_stream_reopens(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _fake, created, _err = self._install_fake_sd(monkeypatch)
+        app = DictationApp(make_cfg(), paste=False)
+        app._open_stream()
+        created[0].active = False  # type: ignore[attr-defined]
+        assert app._ensure_stream_fresh("test") is True
+        assert len(created) == 2
+        assert app.stream is created[1]
+        app._close_stream()
+
+    def test_empty_audio_reopens_stale_stream_and_posts_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _fake, created, _err = self._install_fake_sd(monkeypatch)
+        app = DictationApp(make_cfg(), paste=False)
+        app._open_stream()
+        app.last_callback_at = time.monotonic() - 5.0
+        posts: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            app.overlay, "post", lambda a, t="", seq=-1: posts.append((a, t))
+        )
+        asr = Mock()
+        monkeypatch.setattr(dictate, "transcribe_wav", asr)
+        app._process(1, [], False)
+        assert asr.call_count == 0
+        assert any(a == "error" and "未采集到音频" in t for a, t in posts)
+        assert len(created) == 2
+        assert created[0].closed is True
+        assert app.stream is created[1]
+        app._close_stream()
+        _close_session(app)
+
+    def test_empty_audio_with_fresh_stream_hides(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _fake, created, _err = self._install_fake_sd(monkeypatch)
+        app = DictationApp(make_cfg(), paste=False)
+        app._open_stream()
+        app.last_callback_at = time.monotonic()
+        posts: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            app.overlay, "post", lambda a, t="", seq=-1: posts.append((a, t))
+        )
+        app._process(1, [], False)
+        assert ("hide", "") in posts
+        assert len(created) == 1
+        app._close_stream()
+        _close_session(app)
+
+    def test_key_down_stream_failure_shows_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app = DictationApp(make_cfg(), paste=False)
+        app._stream_monitor_started = True
+        monkeypatch.setattr(app, "_ensure_stream_fresh", lambda reason: False)
+        posts: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            app.overlay, "post", lambda a, t="", seq=-1: posts.append((a, t))
+        )
+        app._on_key_down()
+        assert app.key_held is False
+        assert app.is_recording is False
+        assert app.seq == 0
+        assert posts and posts[0][0] == "error"
+
 
 class TestSingleInstance:
     def test_duplicate_mutex_closes_handle(
