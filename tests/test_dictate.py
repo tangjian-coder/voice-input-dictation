@@ -1247,10 +1247,18 @@ class TestStartupHelpers:
 
 class TestAudioStreamLifecycle:
     def _install_fake_sd(
-        self, monkeypatch: pytest.MonkeyPatch, fail_start: bool = False
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        fail_start: bool = False,
+        devices: list[dict[str, Any]] | None = None,
     ) -> tuple[Any, list[Any], type[Exception]]:
         fake = types.ModuleType("sounddevice")
         created: list[Any] = []
+        fake_devices = devices or []
+        fake.refresh_calls = []  # type: ignore[attr-defined]
+        fake.open_attempts = []  # type: ignore[attr-defined]
+        fake.fail_open = False  # type: ignore[attr-defined]
+        fake.fail_device_ids = set()  # type: ignore[attr-defined]
 
         class PortAudioError(Exception):
             pass
@@ -1258,9 +1266,13 @@ class TestAudioStreamLifecycle:
         class InputStream:
             def __init__(self, **kwargs: Any) -> None:
                 self.kwargs = kwargs
+                self.device = kwargs.get("device")
                 self.started = False
                 self.stopped = False
                 self.closed = False
+                fake.open_attempts.append(self.device)  # type: ignore[attr-defined]
+                if fake.fail_open or self.device in fake.fail_device_ids:  # type: ignore[attr-defined]
+                    raise PortAudioError("open failed")
                 created.append(self)
 
             def start(self) -> None:
@@ -1274,8 +1286,17 @@ class TestAudioStreamLifecycle:
             def close(self) -> None:
                 self.closed = True
 
+        def query_devices(device: Any = None, kind: Any = None) -> Any:
+            if device is None:
+                return fake_devices
+            return fake_devices[int(device)]
+
         fake.PortAudioError = PortAudioError  # type: ignore[attr-defined]
         fake.InputStream = InputStream  # type: ignore[attr-defined]
+        fake.query_devices = query_devices  # type: ignore[attr-defined]
+        fake.default = types.SimpleNamespace(device=[1, 4])  # type: ignore[attr-defined]
+        fake._terminate = lambda: fake.refresh_calls.append("terminate")  # type: ignore[attr-defined]
+        fake._initialize = lambda: fake.refresh_calls.append("initialize")  # type: ignore[attr-defined]
         monkeypatch.setitem(sys.modules, "sounddevice", fake)
         return fake, created, PortAudioError
 
@@ -1409,6 +1430,53 @@ class TestAudioStreamLifecycle:
         assert app.is_recording is False
         assert app.seq == 0
         assert posts and posts[0][0] == "error"
+
+    def test_reopen_refreshes_devices_and_falls_back(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        devices = [
+            {"name": "Mic A", "max_input_channels": 1, "hostapi": 0},
+            {"name": "Default Mic", "max_input_channels": 1, "hostapi": 0},
+            {"name": "Mic B", "max_input_channels": 1, "hostapi": 0},
+        ]
+        fake, created, _err = self._install_fake_sd(monkeypatch, devices=devices)
+        app = DictationApp(make_cfg(), paste=False)
+        app._open_stream()
+        app._last_input_device_name = "Mic B"
+        fake.fail_device_ids.add(1)
+        app.last_callback_at = time.monotonic() - 5.0
+        assert app._ensure_stream_fresh("test") is True
+        assert fake.refresh_calls == ["terminate", "initialize"]
+        assert fake.open_attempts == [None, 1, 2]
+        assert app.stream is created[-1]
+        assert app.stream.kwargs["device"] == 2
+        assert app._last_input_device_name == "Mic B"
+        assert app._reopen_failures == 0
+        app._close_stream()
+
+    def test_reopen_failure_backs_off_and_force_retries(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake, created, _err = self._install_fake_sd(monkeypatch)
+        app = DictationApp(make_cfg(), paste=False)
+        app._open_stream()
+        fake.fail_open = True
+        app.last_callback_at = time.monotonic() - 5.0
+        assert app._ensure_stream_fresh("test") is False
+        assert app._reopen_failures == 1
+        assert app._next_stream_retry_at > time.monotonic()
+        attempts = len(fake.open_attempts)
+        assert app._ensure_stream_fresh("monitor") is False
+        assert len(fake.open_attempts) == attempts
+        assert app._ensure_stream_fresh("key-down", force=True) is False
+        assert len(fake.open_attempts) == attempts + 1
+        assert app._reopen_failures == 2
+        fake.fail_open = False
+        assert app._ensure_stream_fresh("key-down", force=True) is True
+        assert app._reopen_failures == 0
+        assert app._next_stream_retry_at == 0.0
+        assert app.stream is created[-1]
+        app._close_stream()
 
 
 class TestSingleInstance:

@@ -52,7 +52,8 @@ _ASR_RETRY_BUDGET_SECONDS = 45.0
 _MIN_AUDIO_SECONDS = 0.3
 _STREAM_STALE_SECONDS = 2.0
 _STREAM_MONITOR_INTERVAL_SECONDS = 1.0
-_STREAM_RETRY_BACKOFF_SECONDS = 5.0
+_STREAM_RETRY_DELAYS = (5.0, 15.0, 30.0, 60.0)
+_STREAM_FAILURE_LOG_INTERVAL_SECONDS = 300.0
 _RETRIABLE_STATUS = (408, 429, 502, 503, 504)
 _RESET_HOTKEY = "ctrl+alt+r"
 _QUIT_WATCHDOG_SECONDS = 3.0
@@ -1458,6 +1459,9 @@ class DictationApp:
         self.last_callback_at = time.monotonic()
         self._last_status_log_at = 0.0
         self._next_stream_retry_at = 0.0
+        self._reopen_failures = 0
+        self._last_reopen_log_at = 0.0
+        self._last_input_device_name: str | None = None
         self._stream_monitor_started = False
         self.truncated = False
         self.start_time = 0.0
@@ -1550,7 +1554,7 @@ class DictationApp:
             self.key_held = True
         if self._stream_monitor_started or self.stream is not None:
             try:
-                stream_ok = self._ensure_stream_fresh("key-down")
+                stream_ok = self._ensure_stream_fresh("key-down", force=True)
             except Exception:
                 logger.exception("Failed to prepare audio stream")
                 stream_ok = False
@@ -1679,7 +1683,7 @@ class DictationApp:
                 if self._is_stream_stale() and (
                     self._stream_monitor_started or self.stream is not None
                 ):
-                    if self._ensure_stream_fresh("empty-audio"):
+                    if self._ensure_stream_fresh("empty-audio", force=True):
                         self.overlay.post(
                             "error",
                             "未采集到音频，已重置麦克风，请重试",
@@ -1781,7 +1785,7 @@ class DictationApp:
             return True
         return current - self.last_callback_at > _STREAM_STALE_SECONDS
 
-    def _ensure_stream_fresh(self, reason: str) -> bool:
+    def _ensure_stream_fresh(self, reason: str, force: bool = False) -> bool:
         """Reopen the input stream when callbacks stall or it goes inactive."""
         if self.stop_event.is_set():
             return False
@@ -1800,26 +1804,124 @@ class DictationApp:
             )
             if not stale:
                 return True
-            if now < self._next_stream_retry_at:
+            if not force and now < self._next_stream_retry_at:
                 return False
-            logger.warning(
-                "Audio stream unavailable or stale"
-                " (%.1fs without callbacks, reason=%s); reopening",
-                max(0.0, now - last_callback),
-                reason,
-            )
+            if self._reopen_failures == 0:
+                logger.warning(
+                    "Audio stream unavailable or stale"
+                    " (%.1fs without callbacks, reason=%s); reopening",
+                    max(0.0, now - last_callback),
+                    reason,
+                )
             try:
                 self._close_stream()
-                self._open_stream()
+                self._reopen_stream()
             except Exception as exc:
-                logger.exception("Failed to reopen audio stream: %s", exc)
-                self._next_stream_retry_at = (
-                    time.monotonic() + _STREAM_RETRY_BACKOFF_SECONDS
-                )
+                self._reopen_failures += 1
+                delay = _STREAM_RETRY_DELAYS[
+                    min(self._reopen_failures - 1, len(_STREAM_RETRY_DELAYS) - 1)
+                ]
+                self._next_stream_retry_at = time.monotonic() + delay
+                if self._should_log_reopen_failure(now):
+                    logger.warning(
+                        "Failed to reopen audio stream"
+                        " (attempt %d, retry in %.0fs): %s",
+                        self._reopen_failures,
+                        delay,
+                        exc,
+                    )
+                logger.debug("Audio stream reopen traceback", exc_info=True)
                 return False
+            self._reopen_failures = 0
             self._next_stream_retry_at = 0.0
-            logger.info("Audio stream reopened (%s)", reason)
+            self._last_reopen_log_at = 0.0
+            logger.info(
+                "Audio stream reopened (%s, device=%s)",
+                reason,
+                self._last_input_device_name or "unknown",
+            )
             return True
+
+    def _should_log_reopen_failure(self, now: float) -> bool:
+        """Throttle repeated reopen failure warnings."""
+        if self._reopen_failures <= 2:
+            self._last_reopen_log_at = now
+            return True
+        if now - self._last_reopen_log_at >= _STREAM_FAILURE_LOG_INTERVAL_SECONDS:
+            self._last_reopen_log_at = now
+            return True
+        return False
+
+    def _reopen_stream(self) -> None:
+        """Refresh audio devices and try available inputs until one opens."""
+        import sounddevice as sd
+
+        self._refresh_audio_devices(sd)
+        candidates = self._input_device_candidates(sd)
+        last_error: Exception | None = None
+        for device in candidates:
+            try:
+                self._open_stream_device(sd, device)
+                return
+            except Exception as exc:
+                last_error = exc
+                logger.debug(
+                    "Input device %r failed to open: %s", device, exc, exc_info=True
+                )
+        raise RuntimeError(
+            f"All {len(candidates)} input device(s) failed: {last_error}"
+        )
+
+    @staticmethod
+    def _refresh_audio_devices(sd: Any) -> None:
+        """Reinitialize PortAudio so its device list reflects endpoint changes."""
+        terminate = getattr(sd, "_terminate", None)
+        initialize = getattr(sd, "_initialize", None)
+        if not callable(terminate) or not callable(initialize):
+            return
+        try:
+            terminate()
+        except Exception:
+            logger.exception("Failed to terminate PortAudio for refresh")
+        initialize()
+        logger.debug("PortAudio device list refreshed")
+
+    def _input_device_candidates(self, sd: Any) -> list[Any]:
+        """Order input devices to try: configured, default, last-used, then rest."""
+        configured = self.cfg["device"]
+        if configured:
+            return [configured]
+        try:
+            devices = sd.query_devices()
+            inputs = [
+                (index, info)
+                for index, info in enumerate(devices)
+                if int(info.get("max_input_channels", 0)) > 0
+            ]
+        except Exception:
+            logger.debug("Failed to enumerate input devices", exc_info=True)
+            return [None]
+        if not inputs:
+            return [None]
+        candidates: list[Any] = []
+        try:
+            default = sd.default.device
+            default_input = (
+                int(default[0]) if isinstance(default, (list, tuple)) else int(default)
+            )
+            if any(index == default_input for index, _info in inputs):
+                candidates.append(default_input)
+        except Exception:
+            logger.debug("Failed to read default input device", exc_info=True)
+        last_name = self._last_input_device_name
+        if last_name:
+            for index, info in inputs:
+                if str(info.get("name", "")) == last_name and index not in candidates:
+                    candidates.append(index)
+        for index, _info in inputs:
+            if index not in candidates:
+                candidates.append(index)
+        return candidates or [None]
 
     def _close_stream(self) -> None:
         with self._stream_lock:
@@ -1844,13 +1946,17 @@ class DictationApp:
         """Open or reopen the persistent audio stream."""
         import sounddevice as sd
 
+        self._open_stream_device(sd, self.cfg["device"])
+
+    def _open_stream_device(self, sd: Any, device: Any) -> None:
+        """Open and start an input stream for a specific device."""
         with self._stream_lock:
             t0 = time.perf_counter()
             stream = sd.InputStream(
                 samplerate=self.sample_rate,
                 channels=1,
                 dtype="int16",
-                device=self.cfg["device"],
+                device=device,
                 blocksize=0,
                 callback=self._audio_callback,
             )
@@ -1866,11 +1972,12 @@ class DictationApp:
                     logger.exception("Failed to close audio stream after start error")
                 raise
             self.stream = stream
+            self._last_input_device_name = self._input_device_name(sd, stream)
             logger.info(
                 "Persistent audio stream ready in %.0f ms",
                 (time.perf_counter() - t0) * 1000,
             )
-            logger.info("Audio input device: %s", self._input_device_name(sd, stream))
+            logger.info("Audio input device: %s", self._last_input_device_name)
 
     @staticmethod
     def _input_device_name(sd: Any, stream: Any) -> str:
