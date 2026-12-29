@@ -629,8 +629,8 @@ class TestLocalASROffline:
 
     def test_health_url_and_wsl_path(self) -> None:
         assert (
-            dictate._local_health_url("http://127.0.0.1:8000/v1/audio/transcriptions")
-            == "http://127.0.0.1:8000/health"
+            dictate._local_health_url("http://127.0.0.1:18000/v1/audio/transcriptions")
+            == "http://127.0.0.1:18000/health"
         )
         with pytest.raises(ValueError):
             dictate._local_health_url("not-a-url")
@@ -663,6 +663,17 @@ class TestLocalASROffline:
             dictate._ensure_local_service(make_cfg(backend="local"), wait=True) is True
         )
         warmup.assert_called_once()
+
+    def test_ensure_local_service_launcher_failure_returns_false(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            dictate, "_run_local_service_script", Mock(return_value=False)
+        )
+        monkeypatch.setattr(dictate, "_local_asr_ready", Mock(return_value=False))
+        assert (
+            dictate._ensure_local_service(make_cfg(backend="local"), wait=True) is False
+        )
 
     def test_ensure_local_service_async_only_for_local_autostart(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1139,6 +1150,34 @@ class TestGlobalHotkeyHook:
         assert app._reset_key_down is False
         _close_session(app)
 
+    def test_modified_hotkey_passes_through(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app = DictationApp(make_cfg(), paste=False)
+        monkeypatch.setattr(dictate, "_key_down", lambda vk: vk == dictate._VK_LMENU)
+        assert app._on_hotkey_press_event() is True
+        assert app._on_hotkey_release_event() is True
+        assert app._hotkey_q.qsize() == 0
+        assert app._hotkey_pressed is False
+
+    def test_hotkey_auto_repeat_ignored_and_long_gap_recovers(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app, _posts, _pressed, _unhook = self._setup(monkeypatch)
+        app._on_hotkey_down()
+        app._on_hotkey_down()
+        assert app._hotkey_q.qsize() == 1
+        assert app._hotkey_press_id == 1
+        app._hotkey_last_down_at = time.monotonic() - 5.0
+        app._on_hotkey_down()
+        assert app._hotkey_q.qsize() == 3
+        assert app._hotkey_press_id == 2
+        app._on_hotkey_up()
+        app._on_hotkey_up()
+        assert app._hotkey_q.qsize() == 4
+        assert app._hotkey_pressed is False
+        _close_session(app)
+
     def test_hook_exception_never_swallows_key(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1420,16 +1459,198 @@ class TestAudioStreamLifecycle:
     ) -> None:
         app = DictationApp(make_cfg(), paste=False)
         app._stream_monitor_started = True
-        monkeypatch.setattr(app, "_ensure_stream_fresh", lambda reason: False)
+        monkeypatch.setattr(
+            app, "_ensure_stream_fresh", lambda reason, force=False: False
+        )
         posts: list[tuple[str, str]] = []
         monkeypatch.setattr(
             app.overlay, "post", lambda a, t="", seq=-1: posts.append((a, t))
         )
         app._on_key_down()
-        assert app.key_held is False
+        assert app.key_held is True
         assert app.is_recording is False
-        assert app.seq == 0
-        assert posts and posts[0][0] == "error"
+        assert app.seq == 1
+        assert [a for a, _ in posts][:2] == ["recording", "error"]
+        app._finish_recording(release_key=True)
+        assert app.key_held is False
+
+    def test_key_down_shows_overlay_before_slow_reopen(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app = DictationApp(make_cfg(), paste=False)
+        app._stream_monitor_started = True
+        reopen_started = threading.Event()
+        release_reopen = threading.Event()
+        posts: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            app.overlay, "post", lambda a, t="", seq=-1: posts.append((a, t))
+        )
+
+        def slow_ensure(reason: str, force: bool = False) -> bool:
+            reopen_started.set()
+            release_reopen.wait(2.0)
+            return True
+
+        monkeypatch.setattr(app, "_ensure_stream_fresh", slow_ensure)
+        app._start_hotkey_worker()
+        try:
+            t0 = time.perf_counter()
+            app._on_hotkey_down()
+            assert time.perf_counter() - t0 < 0.1
+            assert reopen_started.wait(1.0)
+            assert ("recording", "") in posts
+            assert app.is_recording is False
+            release_reopen.set()
+            deadline = time.monotonic() + 2.0
+            while not app.is_recording and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert app.is_recording is True
+            app._on_hotkey_up()
+            deadline = time.monotonic() + 2.0
+            while app.key_held and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert app.key_held is False
+            assert app.is_recording is False
+            assert app.work_q.qsize() == 1
+        finally:
+            release_reopen.set()
+            app.stop_event.set()
+        _close_session(app)
+
+    def test_manual_reset_during_slow_reopen_cancels_recording(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app = DictationApp(make_cfg(), paste=False)
+        app._stream_monitor_started = True
+        reopen_started = threading.Event()
+        release_reopen = threading.Event()
+        posts: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            app.overlay, "post", lambda a, t="", seq=-1: posts.append((a, t))
+        )
+
+        def slow_ensure(reason: str, force: bool = False) -> bool:
+            reopen_started.set()
+            release_reopen.wait(2.0)
+            return True
+
+        monkeypatch.setattr(app, "_ensure_stream_fresh", slow_ensure)
+        app._start_hotkey_worker()
+        try:
+            app._on_hotkey_down()
+            assert reopen_started.wait(1.0)
+            app._manual_reset()
+            release_reopen.set()
+            time.sleep(0.05)
+            app._on_hotkey_down()  # auto-repeat while still held must be ignored
+            time.sleep(0.05)
+            assert app.is_recording is False
+            assert app.key_held is False
+            assert app.seq == 1
+            assert app.work_q.qsize() == 0
+            assert ("hide", "") in posts
+            app._on_hotkey_up()
+        finally:
+            release_reopen.set()
+            app.stop_event.set()
+        _close_session(app)
+
+    def test_slow_reopen_does_not_consume_max_seconds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app = DictationApp(make_cfg(max_seconds=1), paste=False)
+        app._stream_monitor_started = True
+
+        def slow_ensure(reason: str, force: bool = False) -> bool:
+            time.sleep(1.2)
+            return True
+
+        monkeypatch.setattr(app, "_ensure_stream_fresh", slow_ensure)
+        app._on_key_down()
+        assert app.is_recording is True
+        assert time.monotonic() - app.start_time < 0.2
+        app._check_auto_stop()
+        assert app.is_recording is True
+        app._finish_recording()
+        _close_session(app)
+
+    def test_release_during_slow_reopen_skips_recording(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app = DictationApp(make_cfg(), paste=False)
+        app._stream_monitor_started = True
+        reopen_started = threading.Event()
+        release_reopen = threading.Event()
+        posts: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            app.overlay, "post", lambda a, t="", seq=-1: posts.append((a, t))
+        )
+
+        def slow_ensure(reason: str, force: bool = False) -> bool:
+            reopen_started.set()
+            release_reopen.wait(2.0)
+            return True
+
+        monkeypatch.setattr(app, "_ensure_stream_fresh", slow_ensure)
+        app._start_hotkey_worker()
+        try:
+            app._on_hotkey_down()
+            assert reopen_started.wait(1.0)
+            app._on_hotkey_up()
+            release_reopen.set()
+            time.sleep(0.1)
+            assert app.is_recording is False
+            assert app.key_held is False
+            assert app.work_q.qsize() == 0
+            assert ("busy", "") not in posts
+            assert posts[-1] == ("hide", "")
+        finally:
+            release_reopen.set()
+            app.stop_event.set()
+        _close_session(app)
+
+    def test_finish_after_reset_skips_busy_and_work(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app = DictationApp(make_cfg(), paste=False)
+        posts: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            app.overlay, "post", lambda a, t="", seq=-1: posts.append((a, t))
+        )
+        app._on_key_down()
+        app._manual_reset()
+        app._finish_recording(release_key=True)
+        assert app.work_q.qsize() == 0
+        assert "busy" not in [a for a, _ in posts]
+        assert posts[-1] == ("hide", "")
+        _close_session(app)
+
+    def test_worker_handles_auto_repeat_as_single_recording(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app = DictationApp(make_cfg(), paste=False)
+        posts: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            app.overlay, "post", lambda a, t="", seq=-1: posts.append((a, t))
+        )
+        app._start_hotkey_worker()
+        try:
+            app._on_hotkey_down()
+            for _ in range(5):
+                app._on_hotkey_down()
+            deadline = time.monotonic() + 2.0
+            while not app.is_recording and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert app.is_recording is True and app.seq == 1
+            app._on_hotkey_up()
+            deadline = time.monotonic() + 2.0
+            while app.key_held and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert app.work_q.qsize() == 1
+            assert [a for a, _ in posts].count("recording") == 1
+        finally:
+            app.stop_event.set()
+        _close_session(app)
 
     def test_reopen_refreshes_devices_and_falls_back(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1605,6 +1826,41 @@ class TestQuitLifecycle:
             "unhook",
             "close",
         ]
+        _close_session(app)
+
+    def test_run_registers_nonblocking_hotkey_callbacks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app = DictationApp(make_cfg(), paste=False)
+        monkeypatch.setattr(dictate, "_key_down", lambda vk: False)
+        monkeypatch.setattr(app.overlay, "post", lambda *a, **k: None)
+        monkeypatch.setattr(app.overlay, "thread", Mock())
+        monkeypatch.setattr(app.overlay, "start", lambda: None)
+        monkeypatch.setattr(app, "_open_stream", lambda: None)
+        monkeypatch.setattr(app, "_close_stream", lambda: None)
+        monkeypatch.setattr(dictate, "_resolve_hotkey_scans", Mock())
+        callbacks: dict[str, Any] = {}
+        monkeypatch.setattr(
+            dictate.keyboard,
+            "on_press_key",
+            lambda key, cb, suppress=False: callbacks.__setitem__("press", cb),
+        )
+        monkeypatch.setattr(
+            dictate.keyboard,
+            "on_release_key",
+            lambda key, cb, suppress=False: callbacks.__setitem__("release", cb),
+        )
+
+        def fake_hook(*a: Any, **k: Any) -> None:
+            app.stop_event.set()
+
+        monkeypatch.setattr(dictate.keyboard, "hook", fake_hook)
+        monkeypatch.setattr(dictate.keyboard, "unhook_all", lambda: None)
+        app.run()
+        callbacks["press"](None)
+        callbacks["release"](None)
+        items = list(app._hotkey_q.queue)
+        assert [item[0] for item in items] == ["down", "up"]
         _close_session(app)
 
     def test_main_flushes_logs_and_hard_exits(

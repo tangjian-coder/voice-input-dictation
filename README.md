@@ -37,7 +37,7 @@ flowchart LR
     H --> J[浮窗预览 + 后端标签]
 ```
 
-本地服务由 `scripts/local_asr.sh` 管理，vLLM 仅监听 `127.0.0.1:8000`，模型为 `Qwen3-ASR-1.7B`。Windows 程序通过 `127.0.0.1:8000` 访问 WSL 中的服务。
+本地服务由 `scripts/local_asr.sh` 管理，vLLM 监听 `0.0.0.0:18000`，模型为 `Qwen3-ASR-1.7B`。Windows 程序通过 `127.0.0.1:18000` 访问 WSL 中的服务。
 
 ## 环境要求
 
@@ -115,8 +115,11 @@ bash scripts/local_asr.sh stop     # 停止服务
 |---|---|---|
 | `LOCAL_ASR_MODEL_DIR` | `~/models/Qwen3-ASR-1.7B` | 模型目录 |
 | `LOCAL_ASR_MODEL_NAME` | `Qwen3-ASR-1.7B` | vLLM 服务名，需与配置 `local_model` 一致 |
-| `LOCAL_ASR_PORT` | `8000` | 服务端口 |
+| `LOCAL_ASR_PORT` | `18000` | 服务端口，需与配置 `local_endpoint` 端口一致 |
+| `LOCAL_ASR_HOST` | `0.0.0.0` | vLLM 绑定地址；WSL2 NAT 下供 Windows `localhost` 转发访问 |
 | `LOCAL_ASR_GPU_UTIL` | `0.35` | vLLM 显存占用比例 |
+
+> 默认绑定 `0.0.0.0` 是为了让 Windows 通过 WSL2 的 localhost 转发访问服务。该服务没有认证，请勿把 18000 端口暴露到局域网或公网；如使用 WSL mirrored 网络且无需外部访问，可设置 `LOCAL_ASR_HOST=127.0.0.1`。Windows 的 8000 端口可能被 Hyper-V 动态保留端口段占用，因此默认使用 18000。
 
 冷启动需要加载模型并编译/捕获 CUDA Graph，约 **90 秒**；就绪后单条识别通常为 0.1–0.3 秒。服务就绪前按 F4 会走云端回退（状态显示“回退云端”）。
 
@@ -134,7 +137,7 @@ Copy-Item configs\config.example.json configs\config.json
   "endpoint": "https://api.example.com/v1/chat/completions",
   "model": "your-cloud-asr-model",
   "api_key_env": "CLOUD_ASR_API_KEY",
-  "local_endpoint": "http://127.0.0.1:8000/v1/audio/transcriptions",
+  "local_endpoint": "http://127.0.0.1:18000/v1/audio/transcriptions",
   "local_model": "Qwen3-ASR-1.7B",
   "fallback_to_cloud": true,
   "local_autostart": true,
@@ -156,7 +159,7 @@ Copy-Item configs\config.example.json configs\config.json
 | `endpoint` | 占位值 | 云端 OpenAI 兼容 Chat Completions 地址 |
 | `model` | 占位值 | 云端模型名 |
 | `api_key_env` | `CLOUD_ASR_API_KEY` | 存放云端 API Key 的环境变量名 |
-| `local_endpoint` | `http://127.0.0.1:8000/v1/audio/transcriptions` | 本地 OpenAI 兼容转录接口 |
+| `local_endpoint` | `http://127.0.0.1:18000/v1/audio/transcriptions` | 本地 OpenAI 兼容转录接口 |
 | `local_model` | `Qwen3-ASR-1.7B` | 本地 vLLM 服务名 |
 | `fallback_to_cloud` | `true` | 本地失败时是否自动回退云端 |
 | `local_autostart` | `true` | 启动听写程序时是否自动拉起 WSL 本地服务 |
@@ -227,7 +230,7 @@ $env:CLOUD_ASR_API_KEY = "your-key"
 
 ## 隐私说明
 
-- 本地模式音频只在本机：Windows 程序 → `127.0.0.1` → WSL vLLM，不离开本机。
+- 本地模式音频只在本机：Windows 程序 → `127.0.0.1:18000` → WSL vLLM；WSL 内 vLLM 默认监听 `0.0.0.0` 以便 localhost 转发，请确保防火墙不将该端口暴露到局域网或公网。
 - 启用云端回退时，音频会发送到 `configs/config.json` 中配置的 `endpoint`。
 - 日志只记录耗时和字符数，不记录识别原文；错误片段会做脱敏并截断。
 - 真实配置与密钥环境变量名不要提交到 Git；仓库只提供 `configs/config.example.json` 占位配置。

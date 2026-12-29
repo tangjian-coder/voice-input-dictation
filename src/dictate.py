@@ -54,6 +54,7 @@ _STREAM_STALE_SECONDS = 2.0
 _STREAM_MONITOR_INTERVAL_SECONDS = 1.0
 _STREAM_RETRY_DELAYS = (5.0, 15.0, 30.0, 60.0)
 _STREAM_FAILURE_LOG_INTERVAL_SECONDS = 300.0
+_HOTKEY_REPEAT_GAP_SECONDS = 2.0
 _RETRIABLE_STATUS = (408, 429, 502, 503, 504)
 _RESET_HOTKEY = "ctrl+alt+r"
 _QUIT_WATCHDOG_SECONDS = 3.0
@@ -69,6 +70,8 @@ _VK_LMENU = 0xA4
 _VK_RMENU = 0xA5
 _VK_Q = 0x51
 _VK_R = 0x52
+_VK_LSHIFT = 0xA0
+_VK_RSHIFT = 0xA1
 
 
 def _resolve_hotkey_scans() -> None:
@@ -162,7 +165,7 @@ DEFAULT_CONFIG: AppConfig = {
     "endpoint": "https://api.example.com/v1/chat/completions",
     "model": "your-cloud-asr-model",
     "api_key_env": "CLOUD_ASR_API_KEY",
-    "local_endpoint": "http://127.0.0.1:8000/v1/audio/transcriptions",
+    "local_endpoint": "http://127.0.0.1:18000/v1/audio/transcriptions",
     "local_model": "Qwen3-ASR-1.7B",
     "fallback_to_cloud": True,
     "local_autostart": True,
@@ -404,7 +407,11 @@ def transcribe_local_wav(
         data["language"] = cfg["language"]
     t0 = time.perf_counter()
     resp = session.post(
-        cfg["local_endpoint"], files=files, data=data, timeout=_LOCAL_ASR_TIMEOUT
+        cfg["local_endpoint"],
+        files=files,
+        data=data,
+        timeout=_LOCAL_ASR_TIMEOUT,
+        proxies={"http": "", "https": ""},
     )
     try:
         check_cancelled()
@@ -636,6 +643,20 @@ def _run_local_service_script(cfg: AppConfig) -> bool:
         logger.warning("Cannot resolve local ASR launcher path: %s", exc)
         return False
     try:
+        parts = urlsplit(cfg["local_endpoint"])
+        port = parts.port
+        if port is None:
+            port = 443 if parts.scheme == "https" else 80
+        if not 1 <= port <= 65535:
+            raise ValueError("port out of range")
+    except ValueError as exc:
+        logger.warning("Invalid local endpoint: %s", exc)
+        return False
+    env_args = [
+        f"LOCAL_ASR_PORT={port}",
+        f"LOCAL_ASR_MODEL_NAME={cfg['local_model']}",
+    ]
+    try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         with (LOG_DIR / "local-asr.log").open("ab") as log_file:
             proc = subprocess.Popen(
@@ -644,6 +665,8 @@ def _run_local_service_script(cfg: AppConfig) -> bool:
                     "-d",
                     cfg["local_wsl_distro"],
                     "--",
+                    "env",
+                    *env_args,
                     "bash",
                     wsl_script,
                     "start",
@@ -666,7 +689,11 @@ def _local_asr_ready(cfg: AppConfig) -> bool:
     import requests
 
     try:
-        resp = requests.get(_local_health_url(cfg["local_endpoint"]), timeout=2)
+        resp = requests.get(
+            _local_health_url(cfg["local_endpoint"]),
+            timeout=2,
+            proxies={"http": "", "https": ""},
+        )
         try:
             return resp.status_code == 200
         finally:
@@ -699,7 +726,10 @@ def _ensure_local_service(cfg: AppConfig, wait: bool = False) -> bool:
         if wait:
             return _warmup_local_asr(cfg)
         return True
-    _run_local_service_script(cfg)
+    started = _run_local_service_script(cfg)
+    if not started:
+        logger.warning("Local ASR launcher failed to start")
+        return False
     if not wait:
         return True
     deadline = time.monotonic() + _LOCAL_START_WAIT_SECONDS
@@ -1475,6 +1505,14 @@ class DictationApp:
         self._quit_key_down_at = 0.0
         self._reset_key_down = False
         self._reset_key_down_at = 0.0
+        self._hotkey_q: queue.Queue[tuple[str, int, int | None]] = queue.Queue()
+        self._hotkey_generation = 0
+        self._hotkey_press_id = 0
+        self._hotkey_pressed = False
+        self._hotkey_pass_through = False
+        self._hotkey_last_down_at = 0.0
+        self._active_press_id: int | None = None
+        self._hotkey_worker_started = False
         self.sample_rate = cfg["sample_rate"]
         self.max_seconds = float(cfg["max_seconds"])
 
@@ -1528,6 +1566,97 @@ class DictationApp:
             self.session = requests.Session()
         return self.session
 
+    def _hotkey_has_modifier(self) -> bool:
+        """Return True if Ctrl, Alt, or Shift is held with the hotkey."""
+        return any(
+            _key_down(vk)
+            for vk in (
+                _VK_LCONTROL,
+                _VK_RCONTROL,
+                _VK_LMENU,
+                _VK_RMENU,
+                _VK_LSHIFT,
+                _VK_RSHIFT,
+            )
+        )
+
+    def _on_hotkey_press_event(self) -> bool:
+        """Return True to pass modified hotkeys through the keyboard hook."""
+        if self._hotkey_pass_through:
+            return True
+        if self._hotkey_pressed:
+            self._on_hotkey_down()
+            return False
+        if self._hotkey_has_modifier():
+            self._hotkey_pass_through = True
+            return True
+        self._on_hotkey_down()
+        return False
+
+    def _on_hotkey_release_event(self) -> bool:
+        """Return True to pass modified hotkey releases through the hook."""
+        if self._hotkey_pass_through:
+            self._hotkey_pass_through = False
+            return True
+        if not self._hotkey_pressed:
+            return True
+        self._on_hotkey_up()
+        return False
+
+    def _on_hotkey_down(self) -> None:
+        """Handle hook key-down without blocking; suppress auto-repeat events."""
+        now = time.monotonic()
+        if self._hotkey_pressed:
+            if now - self._hotkey_last_down_at < _HOTKEY_REPEAT_GAP_SECONDS:
+                self._hotkey_last_down_at = now
+                return
+            self._hotkey_pressed = False
+            self._enqueue_hotkey("up", self._hotkey_press_id)
+        self._hotkey_pressed = True
+        self._hotkey_last_down_at = now
+        self._hotkey_press_id += 1
+        self._enqueue_hotkey("down", self._hotkey_press_id)
+
+    def _on_hotkey_up(self) -> None:
+        """Handle hook key-up without blocking."""
+        if not self._hotkey_pressed:
+            return
+        self._hotkey_pressed = False
+        self._enqueue_hotkey("up", self._hotkey_press_id)
+
+    def _enqueue_hotkey(self, action: str, press_id: int | None = None) -> None:
+        """Queue a hotkey transition without blocking the keyboard hook."""
+        self._hotkey_q.put((action, self._hotkey_generation, press_id))
+
+    def _start_hotkey_worker(self) -> None:
+        """Start the thread that executes queued hotkey transitions."""
+        if self._hotkey_worker_started:
+            return
+        self._hotkey_worker_started = True
+        threading.Thread(
+            target=self._hotkey_worker_loop,
+            name="hotkey-worker",
+            daemon=True,
+        ).start()
+
+    def _hotkey_worker_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                action, generation, press_id = self._hotkey_q.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            if self.stop_event.is_set():
+                return
+            if generation != self._hotkey_generation:
+                continue
+            try:
+                if action == "down":
+                    self._on_key_down(generation, press_id)
+                elif action == "up":
+                    self._finish_recording(release_key=True, expected_press_id=press_id)
+            except Exception:
+                logger.exception("Hotkey worker failed for action %s", action)
+
     def _ensure_local_service_async(self) -> None:
         """Start the WSL vLLM service in the background for local mode."""
         if self.cfg["backend"] != "local" or not self.cfg["local_autostart"]:
@@ -1546,71 +1675,108 @@ class DictationApp:
         with self.buf_lock:
             return self.stop_event.is_set() or seq <= self.reset_seq
 
-    def _on_key_down(self) -> None:
-        """Start recording immediately, reopening a stale audio stream first."""
+    def _on_key_down(
+        self, expected_generation: int | None = None, press_id: int | None = None
+    ) -> None:
+        """Show recording feedback first, then ensure the audio stream is ready."""
         with self.buf_lock:
+            if (
+                expected_generation is not None
+                and expected_generation != self._hotkey_generation
+            ):
+                return
             if self.key_held or self.stop_event.is_set():
                 return
             self.key_held = True
+            self.seq += 1
+            seq = self.seq
+            self.chunks = []
+            self.truncated = False
+            self._active_press_id = press_id
+            self.overlay.set_backend(self.cfg["backend"], seq=seq)
+            self.overlay.post("recording", seq=seq)
+        logger.info("Hotkey down (seq=%d)", seq)
+        stream_ok = True
         if self._stream_monitor_started or self.stream is not None:
             try:
                 stream_ok = self._ensure_stream_fresh("key-down", force=True)
             except Exception:
                 logger.exception("Failed to prepare audio stream")
                 stream_ok = False
-            if not stream_ok:
-                with self.buf_lock:
-                    self.key_held = False
-                self.overlay.post(
-                    "error",
-                    "麦克风音频流不可用，请检查输入设备",
-                    seq=self.seq,
-                )
-                return
         with self.buf_lock:
-            if not self.key_held or self.stop_event.is_set():
+            released = press_id is not None and (
+                not self._hotkey_pressed or self._hotkey_press_id != press_id
+            )
+            if released:
+                if self.key_held and self.seq == seq:
+                    self.key_held = False
+                    self.overlay.post("hide", seq=seq)
                 return
-            self.seq += 1
-            seq = self.seq
-            self.chunks = []
-            self.truncated = False
+            if not stream_ok:
+                if self.key_held and self.seq == seq:
+                    self.overlay.post(
+                        "error",
+                        "麦克风音频流不可用，请检查输入设备",
+                        seq=seq,
+                    )
+                return
+            if (
+                not self.key_held
+                or self.stop_event.is_set()
+                or self.seq != seq
+                or (
+                    expected_generation is not None
+                    and expected_generation != self._hotkey_generation
+                )
+            ):
+                return
             self.start_time = time.monotonic()
             self.is_recording = True
-        self.overlay.set_backend(self.cfg["backend"], seq=seq)
-        self.overlay.post("recording", seq=seq)
 
     def _finish_recording(
-        self, release_key: bool = True, expected_seq: int | None = None
+        self,
+        release_key: bool = True,
+        expected_seq: int | None = None,
+        expected_press_id: int | None = None,
     ) -> None:
         """Stop collecting once and hand audio buffer to main worker."""
         if self.stop_event.is_set():
             return
         with self.buf_lock:
+            if (
+                expected_press_id is not None
+                and self._active_press_id != expected_press_id
+            ):
+                return
+            if expected_seq is not None and self.seq != expected_seq:
+                return
             if release_key:
                 self.key_held = False
             if not self.is_recording:
-                return
-            if expected_seq is not None and self.seq != expected_seq:
                 return
             self.is_recording = False
             chunks = self.chunks
             self.chunks = []
             truncated = self.truncated
             seq = self.seq
-        self.level_ref[0] = 0.0
-        self.overlay.post("busy", seq=seq)
-        self.work_q.put((seq, chunks, truncated))
+            self.level_ref[0] = 0.0
+            self.overlay.post("busy", seq=seq)
+            self.work_q.put((seq, chunks, truncated))
+        if release_key:
+            logger.info("Hotkey up (seq=%d)", seq)
 
     def _manual_reset(self) -> None:
         """Cancel current and queued recordings and clear stuck key state."""
         with self.buf_lock:
             self.reset_seq = max(self.reset_seq, self.seq)
+            self._hotkey_generation += 1
+            self._active_press_id = None
             self.key_held = False
             self.is_recording = False
             self.chunks = []
             self.truncated = False
-        self.level_ref[0] = 0.0
-        self.overlay.post("hide")
+            self.level_ref[0] = 0.0
+            self.overlay.post("hide")
         logger.info("Manual reset executed")
 
     def _audio_callback(
@@ -1722,17 +1888,22 @@ class DictationApp:
                 used_backends[0] if used_backends else self.cfg["backend"], seq=seq
             )
             if text:
-                if self.paste and not type_text(text):
-                    self.overlay.post(
-                        "error",
-                        "输入被拦截\uff08目标窗口可能是管理员权限\uff09",
-                        seq=seq,
-                    )
-                    logger.warning("Text injection incomplete or blocked")
+                if self.paste:
+                    if self._is_cancelled_seq(seq):
+                        return
+                    if not type_text(text):
+                        self.overlay.post(
+                            "error",
+                            "输入被拦截\uff08目标窗口可能是管理员权限\uff09",
+                            seq=seq,
+                        )
+                        logger.warning("Text injection incomplete or blocked")
+                        return
+                if self._is_cancelled_seq(seq):
                     return
                 self.overlay.post("preview", text, seq=seq)
                 logger.info("Result ready (audio %.1fs, chars %d)", dur, len(text))
-            else:
+            elif not self._is_cancelled_seq(seq):
                 self.overlay.post("empty", seq=seq)
         except _ASRCancelled:
             logger.info("ASR request cancelled")
@@ -2024,11 +2195,14 @@ class DictationApp:
                 logger.exception("Hotkey scan resolution failed; using defaults")
             self.overlay.start()
             self._overlay_started = True
-            keyboard.on_press_key(hotkey, lambda _: self._on_key_down(), suppress=True)
+            self._start_hotkey_worker()
+            keyboard.on_press_key(
+                hotkey, lambda _: self._on_hotkey_press_event(), suppress=True
+            )
             self._hooks_installed = True
             keyboard.on_release_key(
                 hotkey,
-                lambda _: self._finish_recording(release_key=True),
+                lambda _: self._on_hotkey_release_event(),
                 suppress=True,
             )
             keyboard.hook(self._on_global_key_event, suppress=True)
