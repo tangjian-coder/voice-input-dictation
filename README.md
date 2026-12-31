@@ -31,7 +31,8 @@ flowchart LR
     E -->|local| F[WSL vLLM<br/>Qwen3-ASR-1.7B]
     E -->|cloud| G[云端 ASR 接口]
     F -->|失败且允许回退| G
-    F --> H[normalize_punctuation]
+    F --> K[可选本地标点恢复<br/>ct-punc CPU 模型]
+    K --> H[normalize_punctuation]
     G --> H
     H --> I[SendInput 上屏]
     H --> J[浮窗预览 + 后端标签]
@@ -57,6 +58,8 @@ flowchart LR
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -U pip
 .\.venv\Scripts\python.exe -m pip install -e .
+# 可选：本地听写结果外挂标点恢复模块（CPU 运行，依赖 sherpa-onnx）
+.\.venv\Scripts\python.exe -m pip install -e ".[punctuation]"
 # 可选：开发/测试工具
 .\.venv\Scripts\python.exe -m pip install ruff mypy pytest
 ```
@@ -141,6 +144,8 @@ Copy-Item configs\config.example.json configs\config.json
   "local_model": "Qwen3-ASR-1.7B",
   "fallback_to_cloud": true,
   "local_autostart": true,
+  "local_punctuation_restore": false,
+  "local_punctuation_model": "",
   "local_wsl_distro": "Ubuntu-24.04",
   "hotkey": "f4",
   "quit_hotkey": "ctrl+alt+q",
@@ -162,7 +167,9 @@ Copy-Item configs\config.example.json configs\config.json
 | `local_endpoint` | `http://127.0.0.1:18000/v1/audio/transcriptions` | 本地 OpenAI 兼容转录接口 |
 | `local_model` | `Qwen3-ASR-1.7B` | 本地 vLLM 服务名 |
 | `fallback_to_cloud` | `true` | 本地失败时是否自动回退云端 |
-| `local_autostart` | `true` | 启动听写程序时是否自动拉起 WSL 本地服务 |
+| `local_autostart` | `true` | 启动听写程序时是否自动拉起 WSL 本地服务（`local_asr.sh` 仅支持默认 Qwen3-ASR-1.7B；非默认 `local_model` 需外部启动服务，自检在 `false` 时只探测健康并预热，不拉起脚本） |
+| `local_punctuation_restore` | `false` | 是否为本地识别结果调用外挂标点恢复（仅含中文文本启用，`language=en` 时跳过；补标点后再走 `normalize_punctuation` 规则） |
+| `local_punctuation_model` | `""` | 可选标点模型的 `model.onnx` 本地路径（需使用 `ct-punc` / CT-Transformer ONNX 导出，如 `sherpa-onnx` 兼容格式，配套 `tokens.json` 放在同目录；开启恢复时必填，路径不存在/加载失败时记日志并 60 秒内冷却降级，返回原始本地文本而不触发云端回退） |
 | `local_wsl_distro` | `Ubuntu-24.04` | WSL 发行版名称 |
 | `hotkey` | `f4` | 按住说话热键 |
 | `quit_hotkey` | `ctrl+alt+q` | 退出热键（固定支持） |
@@ -188,7 +195,7 @@ $env:CLOUD_ASR_API_KEY = "your-key"
 # 或者前台运行
 .\.venv\Scripts\python.exe .\src\dictate.py
 
-# 自检：本地模式会启动并预热本地服务
+# 自检：local_autostart=true 时会拉起并预热本地服务；local_autostart=false 时只探测健康并预热，不拉起脚本
 .\.venv\Scripts\python.exe .\src\dictate.py --self-test
 
 # 查看可用输入设备

@@ -151,6 +151,8 @@ class AppConfig(TypedDict):
     local_model: str
     fallback_to_cloud: bool
     local_autostart: bool
+    local_punctuation_restore: bool
+    local_punctuation_model: str
     local_wsl_distro: str
     hotkey: str
     quit_hotkey: str
@@ -169,6 +171,8 @@ DEFAULT_CONFIG: AppConfig = {
     "local_model": "Qwen3-ASR-1.7B",
     "fallback_to_cloud": True,
     "local_autostart": True,
+    "local_punctuation_restore": False,
+    "local_punctuation_model": "",
     "local_wsl_distro": "Ubuntu-24.04",
     "hotkey": "f4",
     "quit_hotkey": "ctrl+alt+q",
@@ -190,7 +194,7 @@ _STR_KEYS = (
     "quit_hotkey",
     "language",
 )
-_BOOL_KEYS = ("fallback_to_cloud", "local_autostart")
+_BOOL_KEYS = ("fallback_to_cloud", "local_autostart", "local_punctuation_restore")
 
 
 def _key_down(vk: int) -> bool:
@@ -224,6 +228,15 @@ def validate_config(raw: Any) -> AppConfig:
             raise ValueError(f"Config key '{k}' must be a boolean")
     if merged["language"] not in ("zh", "en", "auto"):
         raise ValueError("Config key 'language' must be zh, en or auto")
+    if not isinstance(merged["local_punctuation_model"], str):
+        raise ValueError("Config key 'local_punctuation_model' must be a string")
+    if merged["local_punctuation_restore"] and not merged[
+        "local_punctuation_model"
+    ].strip():
+        raise ValueError(
+            "Config key 'local_punctuation_model' is required when "
+            "local_punctuation_restore is true"
+        )
     if merged["quit_hotkey"].strip().lower() != "ctrl+alt+q":
         raise ValueError("Config key 'quit_hotkey' only supports 'ctrl+alt+q'")
     if merged["hotkey"].strip().lower() in ("q", "r", "ctrl+alt+q", "ctrl+alt+r"):
@@ -355,6 +368,100 @@ def extract_local_text(payload: Any) -> str:
 _TRAILING_CLOSERS = " \t\r\n\"'\u201d\u2019\uff09)】》」』]\uff3d"
 
 
+_LOCAL_TAG_RE = re.compile(
+    r"<(?:comma|period|questionmark|exclamationmark|exclaim|other|noise)>",
+    re.IGNORECASE,
+)
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_PUNCTUATOR_RETRY_SECONDS = 60.0
+_PUNCTUATOR_LOCK = threading.Lock()
+_punctuator_cache: tuple[str, Any] | None = None
+_punctuator_fail_cache: tuple[str, float] | None = None
+
+
+class _PunctuatorCooldown(Exception):
+    """Raised when a failed punctuation model path is still in cooldown."""
+
+
+def _strip_local_tags(text: str) -> str:
+    cleaned = _LOCAL_TAG_RE.sub(" ", text)
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+
+
+def _get_local_punctuator(model_path: str) -> Any:
+    global _punctuator_cache, _punctuator_fail_cache
+    path = model_path.strip()
+    with _PUNCTUATOR_LOCK:
+        if _punctuator_cache is not None and _punctuator_cache[0] == path:
+            return _punctuator_cache[1]
+        if (
+            _punctuator_fail_cache is not None
+            and _punctuator_fail_cache[0] == path
+            and time.monotonic() - _punctuator_fail_cache[1] < _PUNCTUATOR_RETRY_SECONDS
+        ):
+            raise _PunctuatorCooldown(path)
+        try:
+            import sherpa_onnx
+
+            model_cfg = sherpa_onnx.OfflinePunctuationModelConfig(
+                ct_transformer=path,
+                num_threads=2,
+            )
+            punct = sherpa_onnx.OfflinePunctuation(
+                sherpa_onnx.OfflinePunctuationConfig(model=model_cfg)
+            )
+        except Exception as exc:
+            _punctuator_fail_cache = (path, time.monotonic())
+            raise RuntimeError(f"failed to load punctuation model: {exc}") from exc
+        _punctuator_cache = (path, punct)
+        _punctuator_fail_cache = None
+        return punct
+
+
+def restore_local_punctuation(
+    text: str,
+    cfg: AppConfig,
+    check_cancel: Callable[[], None] | None = None,
+) -> str:
+    """Restore punctuation via optional local CPU model before normalization."""
+    def cancel_now() -> None:
+        if check_cancel is not None:
+            check_cancel()
+
+    if not cfg["local_punctuation_restore"] or cfg["language"] == "en":
+        return text
+    cleaned = _strip_local_tags(text)
+    if not cleaned:
+        return ""
+    if not _CJK_RE.search(cleaned):
+        return cleaned
+
+    cancel_now()
+    try:
+        punct = _get_local_punctuator(cfg["local_punctuation_model"])
+    except _PunctuatorCooldown:
+        return text
+    except Exception as exc:  # noqa: BLE001  # fallback to original text
+        logger.warning(
+            "Local punctuation model load failed: %s",
+            _sanitize_snippet(str(exc), ""),
+        )
+        return text
+
+    cancel_now()
+    try:
+        with _PUNCTUATOR_LOCK:
+            out = punct.add_punctuation(cleaned)
+    except Exception as exc:  # noqa: BLE001  # fallback to original text
+        logger.warning(
+            "Local punctuation restore failed: %s",
+            _sanitize_snippet(str(exc), ""),
+        )
+        return text
+    cancel_now()
+    return str(out).strip()
+
+
 def normalize_punctuation(text: str) -> str:
     """Turn inner fullwidth punctuation into commas, keep the final mark."""
     tail_stripped = text.rstrip(_TRAILING_CLOSERS)
@@ -419,8 +526,20 @@ def transcribe_local_wav(
         if resp.status_code != 200:
             snippet = _sanitize_snippet(resp.text, "")
             raise RuntimeError(f"Local HTTP {resp.status_code}: {snippet}")
-        text = normalize_punctuation(extract_local_text(resp.json()))
-        logger.info("ASR ok: %.2fs, chars=%d (backend=local)", elapsed, len(text))
+        raw_text = extract_local_text(resp.json())
+        p0 = time.perf_counter()
+        restored = restore_local_punctuation(
+            raw_text, cfg, check_cancel=check_cancelled
+        )
+        punct_ms = (time.perf_counter() - p0) * 1000.0
+        check_cancelled()
+        text = normalize_punctuation(restored)
+        logger.info(
+            "ASR ok: %.2fs (punct %.0fms), chars=%d (backend=local)",
+            elapsed,
+            punct_ms,
+            len(text),
+        )
         return text
     finally:
         resp.close()
@@ -633,6 +752,14 @@ _local_service_proc: subprocess.Popen[bytes] | None = None
 def _run_local_service_script(cfg: AppConfig) -> bool:
     """Spawn the WSL vLLM server as a background process."""
     global _local_service_proc
+    if cfg["local_model"] != DEFAULT_CONFIG["local_model"]:
+        logger.warning(
+            "Refusing local_asr.sh auto-launch for local_model '%s' (script only "
+            "manages default '%s'); start non-default local services externally.",
+            cfg["local_model"],
+            DEFAULT_CONFIG["local_model"],
+        )
+        return False
     script = ROOT / "scripts" / "local_asr.sh"
     if not script.exists():
         logger.warning("Local ASR launcher not found: %s", script)
@@ -1372,7 +1499,7 @@ class Overlay:
                             fit_preview_for_backend(payload, backend),
                             (24, 24, 27),
                             backend,
-                            hold_ms=2500,
+                            hold_ms=500,
                         )
                     elif action == "empty":
                         show_mode(
@@ -2270,7 +2397,11 @@ def self_test(cfg: AppConfig) -> int:
     import requests
 
     if cfg["backend"] == "local":
-        if not _ensure_local_service(cfg, wait=True):
+        if cfg["local_autostart"]:
+            ready = _ensure_local_service(cfg, wait=True)
+        else:
+            ready = _local_asr_ready(cfg) and _warmup_local_asr(cfg)
+        if not ready:
             logger.error("Self-test failed: local ASR service not ready")
             return 1
         cfg = cast(AppConfig, {**cfg, "fallback_to_cloud": False})

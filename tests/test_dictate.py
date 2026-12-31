@@ -39,6 +39,7 @@ from dictate import (
     pill_width_for_text,
     prepare_text_units,
     render_frame_image,
+    restore_local_punctuation,
     rounded_rect_points,
     to_premultiplied_bgra,
     transcribe_wav,
@@ -318,6 +319,326 @@ class TestNormalizePunctuation:
     def test_square_bracket_closers_keep_inner_final_mark(self) -> None:
         assert normalize_punctuation("重点[说明。]") == "重点[说明。]"
         assert normalize_punctuation("\uff3b说明。\uff3d") == "\uff3b说明。\uff3d"
+
+
+class TestRestoreLocalPunctuation:
+    def _reset_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(dictate, "_punctuator_cache", None)
+        monkeypatch.setattr(dictate, "_punctuator_fail_cache", None)
+
+    def test_disabled_returns_text_unchanged(self) -> None:
+        cfg = make_cfg(local_punctuation_restore=False)
+        assert restore_local_punctuation("今天试一下看看效果", cfg) == (
+            "今天试一下看看效果"
+        )
+
+    def test_english_and_non_cjk_auto_skip_loader(self) -> None:
+        loader = Mock()
+        cfg_en = make_cfg(
+            language="en",
+            local_punctuation_restore=True,
+            local_punctuation_model=r"C:\fake\model.onnx",
+        )
+        cfg_auto = {**cfg_en, "language": "auto"}
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(dictate, "_get_local_punctuator", loader)
+            assert restore_local_punctuation("hello world", cfg_en) == "hello world"
+            assert restore_local_punctuation("hello world", cfg_auto) == (
+                "hello world"
+            )
+        loader.assert_not_called()
+
+    def test_restored_output_works_with_normalize_punctuation(self) -> None:
+        class _FakePunct:
+            def add_punctuation(self, text: str) -> str:
+                return "我们今天讨论三个议题。首先是产品发布。最后是团队建设。"
+
+        cfg = make_cfg(
+            local_punctuation_restore=True,
+            local_punctuation_model=r"C:\fake\model.onnx",
+        )
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(dictate, "_get_local_punctuator", lambda _p: _FakePunct())
+            out = restore_local_punctuation("我们今天讨论三个议题", cfg)
+        assert normalize_punctuation(out) == (
+            "我们今天讨论三个议题，首先是产品发布，最后是团队建设。"
+        )
+
+    def test_tags_stripped_and_empty_input_short_circuits(self) -> None:
+        class _FakePunct:
+            def add_punctuation(self, text: str) -> str:
+                assert "<" not in text
+                return text + "。"
+
+        cfg = make_cfg(
+            local_punctuation_restore=True,
+            local_punctuation_model=r"C:\fake\model.onnx",
+        )
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(dictate, "_get_local_punctuator", lambda _p: _FakePunct())
+            assert restore_local_punctuation("嗯 <noise> 好的<comma>知道了", cfg) == (
+                "嗯 好的 知道了。"
+            )
+        assert restore_local_punctuation("<noise>", cfg) == ""
+
+    def test_model_failure_falls_back_to_original_text(self) -> None:
+        def _boom(_p: str) -> Any:
+            raise RuntimeError("missing model")
+
+        cfg = make_cfg(
+            local_punctuation_restore=True,
+            local_punctuation_model=r"C:\fake\missing.onnx",
+        )
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(dictate, "_get_local_punctuator", _boom)
+            assert restore_local_punctuation("测试<noise>文本", cfg) == (
+                "测试<noise>文本"
+            )
+
+    def test_inference_failure_returns_original_text(self) -> None:
+        class _BadPunct:
+            def add_punctuation(self, text: str) -> str:
+                raise RuntimeError("inference failed")
+
+        cfg = make_cfg(
+            local_punctuation_restore=True,
+            local_punctuation_model=r"C:\fake\model.onnx",
+        )
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(dictate, "_get_local_punctuator", lambda _p: _BadPunct())
+            assert restore_local_punctuation("测试文本", cfg) == "测试文本"
+
+    def test_loader_strips_path_and_negative_cache_cooldown(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._reset_cache(monkeypatch)
+        attempts: list[str] = []
+
+        class _Cfg:
+            def __init__(self, **kwargs: Any) -> None:
+                self.kwargs = kwargs
+
+        class _Punct:
+            def __init__(self, cfg: Any) -> None:
+                self.cfg = cfg
+
+            def add_punctuation(self, text: str) -> str:
+                return text + "。"
+
+        fake_mod = types.SimpleNamespace(
+            OfflinePunctuationModelConfig=_Cfg,
+            OfflinePunctuationConfig=_Cfg,
+            OfflinePunctuation=_Punct,
+        )
+
+        class _BrokenOffline:
+            def __init__(self, cfg: Any) -> None:
+                attempts.append(str(cfg))
+                raise RuntimeError("bad path")
+
+        fake_mod.OfflinePunctuation = _BrokenOffline
+        monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_mod)
+        model_path = "  " + r"C:\fake\model.onnx" + "  "
+
+        p1 = dictate._get_local_punctuator
+        with pytest.raises(RuntimeError, match="failed to load"):
+            p1(model_path)
+        assert dictate._punctuator_fail_cache is not None
+        assert dictate._punctuator_fail_cache[0] == r"C:\fake\model.onnx"
+
+        # Second attempt in cooldown raises cooldown without retrying construction.
+        with pytest.raises(dictate._PunctuatorCooldown):
+            p1(r"C:\fake\model.onnx")
+        assert len(attempts) == 1
+
+        # After cooldown expires, a new attempt is allowed and clears failure cache.
+        monkeypatch.setattr(
+            dictate,
+            "_punctuator_fail_cache",
+            (r"C:\fake\model.onnx", time.monotonic() - 120.0),
+        )
+        fake_mod.OfflinePunctuation = _Punct
+        ok = p1(r"C:\fake\model.onnx ")
+        assert ok.add_punctuation("你好") == "你好。"
+        assert dictate._punctuator_fail_cache is None
+
+    def test_cancel_check_exception_propagates_outside_try(self) -> None:
+        def _cancel() -> None:
+            raise dictate._ASRCancelled
+
+        cfg = make_cfg(
+            local_punctuation_restore=True,
+            local_punctuation_model=r"C:\fake\model.onnx",
+        )
+        loader = Mock()
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(dictate, "_get_local_punctuator", loader)
+            with pytest.raises(dictate._ASRCancelled):
+                restore_local_punctuation("中文内容", cfg, check_cancel=_cancel)
+        loader.assert_not_called()
+
+    @pytest.mark.parametrize("bad_value", [None, 1, [], {}])
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_validate_rejects_non_str_model_path(
+        self, bad_value: Any, enabled: bool
+    ) -> None:
+        with pytest.raises(ValueError, match="local_punctuation_model"):
+            make_cfg(
+                local_punctuation_restore=enabled,
+                local_punctuation_model=bad_value,
+            )
+
+    def test_validate_model_path_blank_rules(self) -> None:
+        with pytest.raises(ValueError, match="local_punctuation_model"):
+            make_cfg(local_punctuation_restore=True, local_punctuation_model="   ")
+        assert make_cfg(
+            local_punctuation_restore=False, local_punctuation_model="   "
+        )["local_punctuation_model"] == "   "
+        assert make_cfg().get("local_punctuation_restore") is False
+
+
+class TestLocalPunctuationIntegration:
+    def test_transcribe_local_restores_then_normalizes_one_http(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _FakePunct:
+            def add_punctuation(self, text: str) -> str:
+                return "第一句。第二句。"
+
+        monkeypatch.setattr(dictate, "_get_local_punctuator", lambda _p: _FakePunct())
+        session = Mock(spec=requests.Session)
+        resp = Mock()
+        resp.status_code = 200
+        resp.json.return_value = {"text": "第一句第二句"}
+        session.post.return_value = resp
+        cfg = make_cfg(
+            backend="local",
+            language="zh",
+            local_punctuation_restore=True,
+            local_punctuation_model=r"C:\fake\model.onnx",
+        )
+        out = dictate.transcribe_local_wav(b"w", cfg, session)
+        assert out == "第一句，第二句。"
+        assert session.post.call_count == 1
+        assert resp.close.called
+
+    def test_restore_failure_does_not_trigger_cloud_fallback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _boom(_p: str) -> Any:
+            raise RuntimeError("load failed")
+
+        monkeypatch.setattr(dictate, "_get_local_punctuator", _boom)
+        session = Mock(spec=requests.Session)
+        resp = Mock()
+        resp.status_code = 200
+        resp.json.return_value = {"text": "本地原文"}
+        session.post.return_value = resp
+        cfg = make_cfg(
+            backend="local",
+            language="zh",
+            fallback_to_cloud=True,
+            local_punctuation_restore=True,
+            local_punctuation_model=r"C:\fake\missing.onnx",
+        )
+        assert transcribe_wav(b"w", cfg, session) == "本地原文"
+        assert session.post.call_count == 1
+
+    def test_cloud_result_not_reprocessed_by_local_restore(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        loader = Mock()
+        monkeypatch.setattr(dictate, "_get_local_punctuator", loader)
+        cfg = make_cfg(
+            backend="cloud",
+            language="zh",
+            local_punctuation_restore=True,
+            local_punctuation_model=r"C:\fake\model.onnx",
+        )
+        fake_cloud = Mock(return_value="云。端。结果")
+        monkeypatch.setattr(dictate, "transcribe_cloud_wav", fake_cloud)
+        out = transcribe_wav(b"w", cfg, Mock(spec=requests.Session))
+        assert out == "云。端。结果"
+        loader.assert_not_called()
+
+    def test_run_local_service_script_rejects_non_default_model(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        popen = Mock()
+        monkeypatch.setattr(dictate.subprocess, "Popen", popen)
+        cfg = make_cfg(local_model="SomeOtherASR")
+        assert dictate._run_local_service_script(cfg) is False
+        popen.assert_not_called()
+
+    def test_self_test_with_autostart_false_does_not_launch_script(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(dictate, "_local_asr_ready", Mock(return_value=False))
+        ensure = Mock(return_value=True)
+        monkeypatch.setattr(dictate, "_ensure_local_service", ensure)
+        cfg = make_cfg(backend="local", local_autostart=False)
+        assert dictate.self_test(cfg) == 1
+        ensure.assert_not_called()
+
+        monkeypatch.setattr(dictate, "_local_asr_ready", Mock(return_value=True))
+        warmup = Mock(return_value=True)
+        monkeypatch.setattr(dictate, "_warmup_local_asr", warmup)
+        monkeypatch.setattr(dictate, "transcribe_wav", Mock(return_value="ok"))
+        assert dictate.self_test(cfg) == 0
+        ensure.assert_not_called()
+        warmup.assert_called_once()
+
+    def test_cooldown_via_restore_skips_repeat_warnings(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(dictate, "_punctuator_cache", None)
+        monkeypatch.setattr(
+            dictate,
+            "_punctuator_fail_cache",
+            (r"C:\fake\missing.onnx", time.monotonic()),
+        )
+        warn = Mock()
+        monkeypatch.setattr(dictate.logger, "warning", warn)
+        cfg = make_cfg(
+            local_punctuation_restore=True,
+            local_punctuation_model=r"C:\fake\missing.onnx",
+        )
+        assert restore_local_punctuation("冷却期文本", cfg) == "冷却期文本"
+        warn.assert_not_called()
+
+    def test_cancel_after_loader_and_after_inference_propagates(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _P:
+            def add_punctuation(self, text: str) -> str:
+                return "标点。"
+
+        calls: list[int] = []
+
+        def _cancel() -> None:
+            calls.append(1)
+            if len(calls) == 2:
+                raise dictate._ASRCancelled
+
+        monkeypatch.setattr(dictate, "_get_local_punctuator", lambda _p: _P())
+        cfg = make_cfg(
+            local_punctuation_restore=True,
+            local_punctuation_model=r"C:\fake\model.onnx",
+        )
+        with pytest.raises(dictate._ASRCancelled):
+            restore_local_punctuation("中文文本", cfg, check_cancel=_cancel)
+        assert len(calls) == 2
+
+        calls.clear()
+
+        def _cancel_third() -> None:
+            calls.append(1)
+            if len(calls) == 3:
+                raise dictate._ASRCancelled
+
+        with pytest.raises(dictate._ASRCancelled):
+            restore_local_punctuation("中文文本", cfg, check_cancel=_cancel_third)
+        assert len(calls) == 3
 
 
 class _FakeCancelEvent(threading.Event):

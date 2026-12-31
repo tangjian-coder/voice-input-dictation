@@ -7,6 +7,8 @@
   "local_model": "Qwen3-ASR-1.7B",
   "fallback_to_cloud": true,
   "local_autostart": true,
+  "local_punctuation_restore": false,
+  "local_punctuation_model": "",
   "local_wsl_distro": "Ubuntu-24.04",
   "hotkey": "f4",
   "quit_hotkey": "ctrl+alt+q",
